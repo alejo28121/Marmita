@@ -1284,7 +1284,13 @@ void publicarTelemetria() {
     return;
   }
   // La cola copia el JSON. Nunca esperar por Wi-Fi ni por WebSocket.
-  xQueueOverwrite(telemetryQueue, json);
+  if (xQueueOverwrite(telemetryQueue, json) != pdPASS) {
+    static uint32_t lastQueueLog = 0;
+    if (millis() - lastQueueLog >= 3000UL) {
+      lastQueueLog = millis();
+      Serial.println("[WS] ERROR: no se pudo encolar telemetria");
+    }
+  }
 }
 
 // Tarea de red separada: las conexiones/reintentos no bloquean loop().
@@ -1298,9 +1304,23 @@ void telemetryNetworkTask(void* unused) {
     telemetryWiFiLoop();
     if (telemetryWsConfigured && WiFi.status() == WL_CONNECTED) {
       telemetryWs.loop();
-      if (xQueueReceive(telemetryQueue, packet, 0) == pdTRUE &&
-          telemetryWsConnected) {
-        telemetryWs.sendTXT(packet);
+      // No vaciar la cola hasta que el WebSocket este conectado.
+      if (telemetryWsConnected && telemetryQueue != nullptr &&
+          xQueueReceive(telemetryQueue, packet, 0) == pdTRUE) {
+        const bool sent = telemetryWs.sendTXT(packet);
+        static uint32_t sentCount = 0;
+        static uint32_t lastFailureLog = 0;
+        if (sent) {
+          ++sentCount;
+          if (sentCount == 1 || sentCount % 30 == 0) {
+            Serial.printf("[WS] Envio OK: %lu muestras, bytes=%u\n",
+              (unsigned long)sentCount, (unsigned)strlen(packet));
+          }
+        } else if (millis() - lastFailureLog >= 3000UL) {
+          lastFailureLog = millis();
+          Serial.printf("[WS] ERROR sendTXT, WiFi=%d, bytes=%u\n",
+            (int)WiFi.status(), (unsigned)strlen(packet));
+        }
       }
     } else {
       // Descartar muestra antigua; el siguiente ciclo genera la actual.
