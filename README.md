@@ -6,15 +6,15 @@ Panel industrial **de solo lectura** para supervisar la secuencia de calentamien
 
 ```text
 ESP32 (PT100, GPIO27, pulsadores, estados)
-       └── WiFi / WebSocket protegido (/ws/esp32) ──> Express + ws
+       └── WiFi / HTTPS POST (/api/device/telemetry) ──> Express + ws
                                                       ├── /api/health
                                                       ├── /api/telemetry
                                                       └── /ws/dashboard ──> React, Motion, Recharts
 ```
 
 - `frontend/`: React + Vite + Motion (`motion/react`) + Lucide React + Recharts.
-- `backend/`: Node.js + Express + Helmet + CORS, WebSocket con token del ESP32, rate limits, validación estricta y latido.
-- `firmware/SCP100/`: sketch ESP32, telemetría JSON periódica en cola FreeRTOS y conexión WebSocket desde otra tarea.
+- `backend/`: Node.js + Express + Helmet + CORS, HTTPS POST con token para la ESP32, rate limits, validación estricta y WebSocket para el dashboard.
+- `firmware/SCP100/`: sketch ESP32, telemetría JSON periódica en cola FreeRTOS y envío HTTPS desde otra tarea.
 
 No se agregó Supabase todavía: el backend guarda solo **las últimas 180 temperaturas en memoria** y eventos recientes. No es persistente ni auditable tras reiniciar el servidor. Si deseas históricos permanentes, instalaremos Supabase posteriormente.
 
@@ -51,22 +51,22 @@ npm run dev
 - Panel: **http://localhost:5173**
 - API: **http://localhost:3001/api/health**
 - WebSocket dashboard: **ws://localhost:3001/ws/dashboard**
-- WebSocket ESP32: **ws://IP-LAN-DEL-PC:3001/ws/esp32**, autenticación por cabecera `x-device-token`.
+- Telemetría ESP32: **POST http://IP-LAN-DEL-PC:3001/api/device/telemetry** en LAN aislada o **HTTPS** con CA válida hacia Render, autenticación por cabecera `x-device-token`.
 
 ## Firmware
 
 Ver instrucciones específicas en [firmware/README.md](firmware/README.md). Hay que copiar `firmware/SCP100/telemetry_config.example.h` a `firmware/SCP100/telemetry_config.h` y completar SSID, clave WiFi, IP local del PC y mismo token.
 
-`telemetry_config.h` está excluido de git para evitar que subas secretos. El firmware envía JSON a intervalos de un segundo por WebSocket. La cola de telemetría se limita a la última muestra para no interferir con la lógica del proceso si la red falla.
+`telemetry_config.h` está excluido de git para evitar que subas secretos. El firmware envía JSON a intervalos aproximados de un segundo por HTTPS POST. La cola de telemetría se limita a la última muestra para no interferir con la lógica del proceso si la red falla.
 
-Para producción remota, usar **WSS** con certificado CA configurado y un reverse proxy HTTPS. El firmware se niega a iniciar WSS si no se suministra una CA. **Nunca usar WS sin TLS a través de Internet**.
+Para producción remota, usar **HTTPS** con certificado CA configurado. El firmware comprueba el certificado y la hora NTP antes de publicar. **Nunca enviar telemetría ni token sin TLS a través de Internet**.
 
 ## API
 
 - `GET /api/health`: salud del backend, presencia de dispositivo, antigüedad de la última telemetría.
 - `GET /api/telemetry`: snapshot actual, histórico en memoria y eventos.
 - `WS /ws/dashboard`: servidor transmite snapshots de solo lectura; rechaza comandos.
-- `WS /ws/esp32`: un equipo autenticado a la vez, recibe telemetría JSON y la valida.
+- `POST /api/device/telemetry`: recibe JSON de una ESP32 autenticada mediante `x-device-token` (la ruta WebSocket `/ws/esp32` queda por compatibilidad).
 
 Los snapshots incluyen `deviceConnected` y `stale`. Una muestra se considera obsoleta si el equipo se desconectó o lleva más de 7 segundos sin transmitir. Una desconexión **no** transforma la última lectura en una lectura válida actual.
 
