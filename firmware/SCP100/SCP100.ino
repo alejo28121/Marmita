@@ -2,6 +2,9 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebSocketsClient.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
 #include "telemetry_config.h"
 #include <SPI.h>
 #include <Wire.h>
@@ -75,6 +78,8 @@ bool telemetryWsConnected = false;
 uint32_t telemetryLastSend = 0;
 uint32_t telemetryLastWifiAttempt = 0;
 uint32_t telemetryLastWsTick = 0;
+// Cola de 1 elemento: el bucle de control nunca espera a la red.
+QueueHandle_t telemetryQueue = nullptr;
 uint32_t telemetryBatch = 1;
 char telemetryBootId[20] = {0};
 float telemetryStartTemperature = NAN;
@@ -1128,7 +1133,7 @@ void telemetryEvent(WStype_t type, uint8_t* payload, size_t length) {
 
 void iniciarTelemetria() {
   // No se inicia si falta una credencial; no se modifica el proceso.
-  if (strlen(WIFI_SSID) == 0 || strlen(ESP32_TOKEN) < 32 ||
+  if (strlen(WIFI_SSID) == 0 || strlen(ESP32_TOKEN) < 32 || strlen(ESP32_TOKEN) > 160 ||
       strlen(WS_HOST) == 0) {
     Serial.println("[WS] Configuracion incompleta, telemetria deshabilitada");
     return;
@@ -1167,7 +1172,7 @@ void telemetryWiFiLoop() {
 }
 
 void publicarTelemetria() {
-  if (!telemetryWsConnected || WiFi.status() != WL_CONNECTED) return;
+  if (telemetryQueue == nullptr) return;
   if (millis() - telemetryLastSend < 1000UL) return;
   telemetryLastSend = millis();
   char tempStr[24];
@@ -1179,7 +1184,7 @@ void publicarTelemetria() {
   else strcpy(goodStr, "null");
 
   const unsigned long remainingMs = (unsigned long)tiempoRestanteActual();
-  char json[1600];
+  static char json[1600];
   const int length = snprintf(json, sizeof(json),
     "{"
     "\"schemaVersion\":1,"
@@ -1232,7 +1237,31 @@ void publicarTelemetria() {
     Serial.println("[WS] Mensaje demasiado grande");
     return;
   }
-  telemetryWs.sendTXT(json, (size_t)length);
+  // La cola copia el JSON. Nunca esperar por Wi-Fi ni por WebSocket.
+  xQueueOverwrite(telemetryQueue, json);
+}
+
+// Tarea de red separada: las conexiones/reintentos no bloquean loop().
+void telemetryNetworkTask(void* unused) {
+  (void)unused;
+  char packet[1600];
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  telemetryLastWifiAttempt = millis() - 15000UL;
+  for (;;) {
+    telemetryWiFiLoop();
+    if (telemetryWsConfigured && WiFi.status() == WL_CONNECTED) {
+      telemetryWs.loop();
+      if (xQueueReceive(telemetryQueue, packet, 0) == pdTRUE &&
+          telemetryWsConnected) {
+        telemetryWs.sendTXT(packet);
+      }
+    } else {
+      // Descartar muestra antigua; el siguiente ciclo genera la actual.
+      if (telemetryQueue != nullptr) xQueueReset(telemetryQueue);
+    }
+    vTaskDelay(pdMS_TO_TICKS(25));
+  }
 }
 
 // =========================================
@@ -1337,10 +1366,19 @@ void setup() {
 
   actualizarSalidas();
   snprintf(telemetryBootId, sizeof(telemetryBootId), "%08lx", (unsigned long)esp_random());
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  telemetryLastWifiAttempt = millis();
+  telemetryQueue = xQueueCreate(1, 1600);
+  if (!telemetryQueue) {
+    Serial.println("[WS] No se pudo reservar memoria de telemetria");
+  } else {
+    BaseType_t created = xTaskCreatePinnedToCore(
+      telemetryNetworkTask, "TelemetryNetwork", 8192, nullptr, 1, nullptr, 0
+    );
+    if (created != pdPASS) {
+      Serial.println("[WS] No se pudo iniciar tarea de red");
+      vQueueDelete(telemetryQueue);
+      telemetryQueue = nullptr;
+    }
+  }
 }
 
 // =========================================
@@ -1368,11 +1406,6 @@ void loop() {
     estadoSerial();
   }
 
-  // Comunicacion despues del control local.
-  telemetryWiFiLoop();
-  if (telemetryWsConfigured && millis() - telemetryLastWsTick >= 25UL) {
-    telemetryLastWsTick = millis();
-    telemetryWs.loop();
-  }
+  // Solo copiar el snapshot a una cola. La red corre en otra tarea.
   publicarTelemetria();
 }

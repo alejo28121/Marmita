@@ -5,3 +5,4 @@ dist/
 !.env.example
 .DS_Store
 *.log
+firmware/SCP100/telemetry_config.h
