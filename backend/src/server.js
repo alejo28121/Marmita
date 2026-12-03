@@ -44,6 +44,8 @@ let current = null;
 let history = [];
 let events = [];
 let lastTelemetryAt = 0;
+let lastHttpTelemetryAt = 0;
+let httpSamplesReceived = 0;
 let eventSeq = 0;
 const ipHits = new Map();
 
@@ -76,7 +78,8 @@ function addEvent(level, message) {
   events = events.slice(0, MAX_EVENTS);
 }
 function isDeviceConnected() {
-  return device !== null && device.readyState === WebSocket.OPEN;
+  return (device !== null && device.readyState === WebSocket.OPEN)
+    || (lastHttpTelemetryAt !== 0 && Date.now() - lastHttpTelemetryAt <= SAMPLE_STALE_MS);
 }
 function isStale() {
   return !lastTelemetryAt || !isDeviceConnected() || (Date.now() - lastTelemetryAt > SAMPLE_STALE_MS);
@@ -164,6 +167,24 @@ function ingest(input) {
 app.use("/api", (req, res, next) => {
   if (!takeIpSlot(req, 180)) return res.status(429).json({ error: "Too many requests" });
   next();
+});
+app.post("/api/device/telemetry", (req, res) => {
+  if (!deviceEnabled) return res.status(503).json({ error: "Device telemetry disabled" });
+  if (!constantTimeMatch(req.headers["x-device-token"])) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+  if (!validateTelemetry(req.body)) {
+    console.warn("[HTTP/ESP32] Muestra rechazada: esquema invalido");
+    return res.status(422).json({ error: "Invalid telemetry" });
+  }
+  // Los datos solo pueden provenir del dispositivo autenticado.
+  ingest(req.body);
+  lastHttpTelemetryAt = Date.now();
+  httpSamplesReceived++;
+  if (httpSamplesReceived === 1 || httpSamplesReceived % 30 === 0) {
+    console.info("[HTTP/ESP32] Telemetria OK: " + httpSamplesReceived + " muestras");
+  }
+  res.status(204).end();
 });
 app.get("/api/health", (_req, res) => res.json({
   ok: true, service: "scp100-backend", deviceConnected: isDeviceConnected(),
