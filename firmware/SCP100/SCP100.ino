@@ -1127,6 +1127,11 @@ void telemetryEvent(WStype_t type, uint8_t* payload, size_t length) {
   if (type == WStype_CONNECTED) {
     telemetryWsConnected = true;
     Serial.println("[WS] CONECTADO con Render");
+    // Diagnostico: trama minima para separar transporte de JSON.
+    const bool pingSent = telemetryWs.sendPing();
+    Serial.printf("[WS] Ping de prueba enviado=%s\n", pingSent ? "SI" : "NO");
+  } else if (type == WStype_PONG) {
+    Serial.println("[WS] Pong recibido de Render");
   } else if (type == WStype_DISCONNECTED) {
     telemetryWsConnected = false;
     Serial.printf("[WS] Desconectado; WiFi=%s, heap=%lu\n",
