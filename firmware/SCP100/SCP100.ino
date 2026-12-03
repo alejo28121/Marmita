@@ -2,7 +2,8 @@
 #include <Arduino.h>
 #include <time.h>
 #include <WiFi.h>
-#include <WebSocketsClient.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
@@ -72,17 +73,13 @@ constexpr float OFFSET_C = 5.4f;
 // =========================================
 // MODULOS
 // =========================================
-// Telemetria: WebSocket de salida, solo lectura.
-WebSocketsClient telemetryWs;
-bool telemetryWsConfigured = false;
-bool telemetryWsConnected = false;
+// Telemetria HTTPS saliente, sin comandos remotos.
 bool telemetryConfigFailed = false;
 bool telemetryNtpStarted = false;
 bool telemetryWiFiWasUp = false;
 uint32_t telemetryNtpLastLog = 0;
 uint32_t telemetryLastSend = 0;
 uint32_t telemetryLastWifiAttempt = 0;
-uint32_t telemetryLastWsTick = 0;
 // Cola de 1 elemento: el bucle de control nunca espera a la red.
 QueueHandle_t telemetryQueue = nullptr;
 uint32_t telemetryBatch = 1;
@@ -1123,66 +1120,6 @@ float telemetryProgress() {
   }
 }
 
-void telemetryEvent(WStype_t type, uint8_t* payload, size_t length) {
-  if (type == WStype_CONNECTED) {
-    telemetryWsConnected = true;
-    Serial.println("[WS] CONECTADO con Render");
-    // Diagnostico: trama minima para separar transporte de JSON.
-    const bool pingSent = telemetryWs.sendPing();
-    Serial.printf("[WS] Ping de prueba enviado=%s\n", pingSent ? "SI" : "NO");
-  } else if (type == WStype_PONG) {
-    Serial.println("[WS] Pong recibido de Render");
-  } else if (type == WStype_DISCONNECTED) {
-    telemetryWsConnected = false;
-    Serial.printf("[WS] Desconectado; WiFi=%s, heap=%lu\n",
-      WiFi.status() == WL_CONNECTED ? "OK" : "SIN RED",
-      (unsigned long)ESP.getFreeHeap());
-  } else if (type == WStype_ERROR) {
-    Serial.print("[WS] Error WebSocket");
-    if (payload && length) {
-      Serial.print(": ");
-      const size_t limit = length < 140 ? length : 140;
-      for (size_t i = 0; i < limit; ++i) {
-        const uint8_t c = payload[i];
-        Serial.write((c >= 32 && c <= 126) ? c : '.');
-      }
-    }
-    Serial.println();
-  }
-  // El dispositivo nunca ejecuta comandos de la red.
-}
-
-void iniciarTelemetria() {
-  if (strlen(WIFI_SSID) == 0 || strlen(ESP32_TOKEN) < 32 ||
-      strlen(ESP32_TOKEN) > 160 || strlen(WS_HOST) == 0) {
-    Serial.println("[WS] Configuracion invalida: WiFi, host o token");
-    telemetryConfigFailed = true;
-    return;
-  }
-#if TELEMETRY_TLS
-  if (strlen(WS_CA_CERT) < 100 ||
-      strstr(WS_CA_CERT, "BEGIN CERTIFICATE") == nullptr) {
-    Serial.println("[WS] Certificado CA ausente o incompleto");
-    telemetryConfigFailed = true;
-    return;
-  }
-#endif
-  telemetryWs.onEvent(telemetryEvent);
-  telemetryWs.setReconnectInterval(5000);
-  static char headers[220];
-  snprintf(headers, sizeof(headers), "x-device-token: %s\r\n", ESP32_TOKEN);
-  telemetryWs.setExtraHeaders(headers);
-  Serial.printf("[WS] Conectando a %s:%u%s (TLS=%d)\n",
-    WS_HOST, (unsigned)WS_PORT, WS_PATH, (int)TELEMETRY_TLS);
-#if TELEMETRY_TLS
-  telemetryWs.beginSslWithCA(WS_HOST, WS_PORT, WS_PATH, WS_CA_CERT);
-#else
-  telemetryWs.begin(WS_HOST, WS_PORT, WS_PATH);
-  Serial.println("[WS] ADVERTENCIA: Sin TLS, solo LAN protegida");
-#endif
-  telemetryWsConfigured = true;
-}
-
 void telemetryWiFiLoop() {
   if (WiFi.status() == WL_CONNECTED) {
     if (!telemetryWiFiWasUp) {
@@ -1192,27 +1129,24 @@ void telemetryWiFiLoop() {
     }
 #if TELEMETRY_TLS
     if (!telemetryNtpStarted) {
-      configTime(0, 0, "pool.ntp.org", "time.google.com");
+      configTime(0, 0, "time.google.com", "time.cloudflare.com", "pool.ntp.org");
       telemetryNtpStarted = true;
-      Serial.println("[NET] Sincronizando UTC por NTP para TLS");
+      Serial.println("[NET] Sincronizando UTC por NTP para HTTPS");
     }
-    const time_t utc = time(nullptr);
-    if (utc < 1735689600) {
+    if (time(nullptr) < 1735689600) {
       if (millis() - telemetryNtpLastLog >= 10000UL) {
         telemetryNtpLastLog = millis();
-        Serial.println("[NET] Aun sin hora valida; WSS en espera");
+        Serial.println("[NET] Sin hora valida; HTTPS en espera");
       }
-      return;
     }
 #endif
-    if (!telemetryWsConfigured && !telemetryConfigFailed) iniciarTelemetria();
     return;
   }
   if (telemetryWiFiWasUp) {
-    Serial.println("[NET] WiFi perdido; reconectando");
     telemetryWiFiWasUp = false;
+    telemetryNtpStarted = false;
+    Serial.println("[NET] WiFi perdido; reconectando");
   }
-  telemetryWsConnected = false;
   const uint32_t now = millis();
   if (now - telemetryLastWifiAttempt < 15000UL) return;
   telemetryLastWifiAttempt = now;
@@ -1221,6 +1155,76 @@ void telemetryWiFiLoop() {
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 }
 
+bool telemetryCanPost() {
+  if (telemetryConfigFailed) return false;
+  if (WiFi.status() != WL_CONNECTED) return false;
+#if TELEMETRY_TLS
+  if (time(nullptr) < 1735689600) return false;
+#endif
+  return true;
+}
+
+bool validateTelemetryConfiguration() {
+  if (strlen(WIFI_SSID) == 0 || strlen(ESP32_TOKEN) < 32 ||
+      strlen(ESP32_TOKEN) > 160 || strlen(WS_HOST) == 0) {
+    Serial.println("[HTTP] Configuracion incompleta: WiFi, host o token");
+    return false;
+  }
+#if TELEMETRY_TLS
+  if (strlen(WS_CA_CERT) < 100 ||
+      strstr(WS_CA_CERT, "BEGIN CERTIFICATE") == nullptr) {
+    Serial.println("[HTTP] Falta un certificado CA PEM valido");
+    return false;
+  }
+#endif
+  return true;
+}
+
+void sendTelemetryHttps(const char* packet) {
+  static uint32_t successfulPosts = 0;
+  static uint32_t lastErrorLog = 0;
+  char url[240];
+  snprintf(url, sizeof(url), "%s://%s:%u/api/device/telemetry",
+    TELEMETRY_TLS ? "https" : "http", WS_HOST, (unsigned)WS_PORT);
+  HTTPClient http;
+  http.setTimeout(5000);
+  bool started = false;
+#if TELEMETRY_TLS
+  WiFiClientSecure client;
+  client.setCACert(WS_CA_CERT);
+  client.setTimeout(5);
+  started = http.begin(client, url);
+#else
+  WiFiClient client;
+  client.setTimeout(5);
+  started = http.begin(client, url);
+#endif
+  if (!started) {
+    if (millis() - lastErrorLog >= 3000UL) {
+      lastErrorLog = millis();
+      Serial.println("[HTTP] No se pudo iniciar la peticion");
+    }
+    return;
+  }
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("x-device-token", ESP32_TOKEN);
+  const int status = http.POST((uint8_t*)packet, strlen(packet));
+  if (status == 204) {
+    successfulPosts++;
+    if (successfulPosts == 1 || successfulPosts % 30 == 0) {
+      Serial.printf("[HTTP] Telemetria aceptada: %lu muestras\n",
+        (unsigned long)successfulPosts);
+    }
+  } else if (millis() - lastErrorLog >= 3000UL) {
+    lastErrorLog = millis();
+    if (status > 0)
+      Serial.printf("[HTTP] Servidor respondio %d\n", status);
+    else
+      Serial.printf("[HTTP] Error de red (%d): %s\n",
+        status, http.errorToString(status).c_str());
+  }
+  http.end();
+}
 
 void publicarTelemetria() {
   if (telemetryQueue == nullptr) return;
@@ -1305,33 +1309,14 @@ void telemetryNetworkTask(void* unused) {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   telemetryLastWifiAttempt = millis() - 15000UL;
+  telemetryConfigFailed = !validateTelemetryConfiguration();
   for (;;) {
     telemetryWiFiLoop();
-    if (telemetryWsConfigured && WiFi.status() == WL_CONNECTED) {
-      telemetryWs.loop();
-      // No vaciar la cola hasta que el WebSocket este conectado.
-      if (telemetryWsConnected && telemetryQueue != nullptr &&
-          xQueueReceive(telemetryQueue, packet, 0) == pdTRUE) {
-        const bool sent = telemetryWs.sendTXT(packet);
-        static uint32_t sentCount = 0;
-        static uint32_t lastFailureLog = 0;
-        if (sent) {
-          ++sentCount;
-          if (sentCount == 1 || sentCount % 30 == 0) {
-            Serial.printf("[WS] Envio OK: %lu muestras, bytes=%u\n",
-              (unsigned long)sentCount, (unsigned)strlen(packet));
-          }
-        } else if (millis() - lastFailureLog >= 3000UL) {
-          lastFailureLog = millis();
-          Serial.printf("[WS] ERROR sendTXT, WiFi=%d, bytes=%u\n",
-            (int)WiFi.status(), (unsigned)strlen(packet));
-        }
-      }
-    } else {
-      // Descartar muestra antigua; el siguiente ciclo genera la actual.
-      if (telemetryQueue != nullptr) xQueueReset(telemetryQueue);
+    if (telemetryCanPost() && telemetryQueue != nullptr &&
+        xQueueReceive(telemetryQueue, packet, 0) == pdTRUE) {
+      sendTelemetryHttps(packet);
     }
-    vTaskDelay(pdMS_TO_TICKS(25));
+    vTaskDelay(pdMS_TO_TICKS(100));
   }
 }
 
