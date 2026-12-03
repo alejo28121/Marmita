@@ -236,20 +236,39 @@ deviceWss.on("connection", ws => {
   let errors = 0;
   ws.on("pong", () => { ws.isAlive = true; });
   ws.on("message", (data, isBinary) => {
-    if (isBinary || data.length > 8192) return ws.close(1009, "Payload too large");
+    if (isBinary || data.length > 8192) {
+      console.warn("[WS/ESP32] Mensaje binario o demasiado grande");
+      return ws.close(1009, "Payload too large");
+    }
     const now = Date.now();
-    if (now - lastSampleAt < MESSAGE_INTERVAL_MS) return ws.close(1008, "Rate limit");
+    if (now - lastSampleAt < MESSAGE_INTERVAL_MS) {
+      console.warn("[WS/ESP32] Muestras enviadas demasiado rapido");
+      return ws.close(1008, "Rate limit");
+    }
     lastSampleAt = now;
     try {
       const parsed = JSON.parse(data.toString());
-      if (!validateTelemetry(parsed)) throw new Error("Invalid shape");
+      if (!validateTelemetry(parsed)) {
+        const keys = ["schemaVersion","deviceId","batchId","state","temperature","objective","tolerance","durationMs","remainingMs","positionOK","pt100Valid","motorPermit","alarm"];
+        const badFields = keys.filter(key => !(key in parsed) || parsed[key] === undefined);
+        const safeState = typeof parsed.state === "string" ? safeText(parsed.state, 40) : "?";
+        console.warn("[WS/ESP32] Telemetria rechazada. Campos ausentes: " + badFields.join(",") + "; state=" + safeState);
+        throw new Error("Invalid shape");
+      }
       errors = 0;
       ingest(parsed);
-    } catch {
-      if (++errors >= 3) ws.close(1008, "Invalid telemetry");
+    } catch (error) {
+      errors++;
+      console.warn("[WS/ESP32] Muestra invalida " + errors + "/3: " + error.message);
+      if (errors >= 3) {
+        console.warn("[WS/ESP32] Cerrando conexion por mensajes invalidos");
+        ws.close(1008, "Invalid telemetry");
+      }
     }
   });
-  ws.on("close", () => {
+  ws.on("close", (code, reason) => {
+    console.warn("[WS/ESP32] Conexion cerrada codigo=" + code +
+      " motivo=" + safeText(reason.toString(), 80));
     if (device === ws) {
       device = null;
       addEvent("warning", "ESP32 desconectada");
