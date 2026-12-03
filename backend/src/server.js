@@ -178,8 +178,8 @@ app.post("/api/device/telemetry", (req, res) => {
     return res.status(422).json({ error: "Invalid telemetry" });
   }
   // Los datos solo pueden provenir del dispositivo autenticado.
-  ingest(req.body);
   lastHttpTelemetryAt = Date.now();
+  ingest(req.body);
   httpSamplesReceived++;
   if (httpSamplesReceived === 1 || httpSamplesReceived % 30 === 0) {
     console.info("[HTTP/ESP32] Telemetria OK: " + httpSamplesReceived + " muestras");
