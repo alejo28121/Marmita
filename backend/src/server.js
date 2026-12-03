@@ -1,118 +1,265 @@
 import "dotenv/config";
 import http from "node:http";
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { timingSafeEqual } from "node:crypto";
 import express from "express";
 import cors from "cors";
+import helmet from "helmet";
 import { WebSocket, WebSocketServer } from "ws";
-import { createSimulator } from "./simulator.js";
 
 const app = express();
 app.disable("x-powered-by");
+app.use(helmet());
+app.use(express.json({ limit: "8kb" }));
+const allowedOrigins = (process.env.CORS_ORIGIN || "http://localhost:5173")
+  .split(",").map(s => s.trim()).filter(Boolean);
+app.use(cors({ origin(origin, cb) { cb(null, !origin || allowedOrigins.includes(origin)); } }));
+app.use((_req, res, next) => { res.setHeader("Cache-Control", "no-store"); next(); });
+
 const port = Number(process.env.PORT || 3001);
-const mode = process.env.TELEMETRY_MODE === "device" ? "device" : "demo";
-const allowedOrigins = (process.env.CORS_ORIGIN || "http://localhost:5173").split(",").map(v => v.trim());
-app.use(cors({ origin: allowedOrigins }));
-app.use(express.json({ limit: "32kb" }));
+if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid PORT");
+const token = String(process.env.ESP32_TOKEN || "").trim();
+const deviceEnabled = token.length >= 32 && !/change.me|replace|example/i.test(token);
+const SAMPLE_STALE_MS = 7000;
+const MAX_HISTORY = 180;
+const MAX_EVENTS = 60;
+const MAX_DASHBOARDS = 30;
+const MESSAGE_INTERVAL_MS = 250; // max 4 muestras por segundo
+const STATES = new Set([
+  "ESPERA_INICIO", "CALENTAMIENTO", "ESPERA_OBJETIVO",
+  "MANTENIMIENTO", "ESPERA_ENCENDIDO", "RECUPERANDO",
+  "ESPERA_APAGADO", "FINALIZADO", "DESCARGA", "FALLO"
+]);
+
 const server = http.createServer(app);
-const dashboardWss = new WebSocketServer({ noServer: true });
-const deviceWss = new WebSocketServer({ noServer: true });
-const clients = new Set();
-const simulator = createSimulator();
-let deviceSocket = null;
-let latest = null;
+server.headersTimeout = 10000;
+server.requestTimeout = 15000;
+server.maxHeadersCount = 48;
+
+const dashboardWss = new WebSocketServer({ noServer: true, maxPayload: 1024, perMessageDeflate: false });
+const deviceWss = new WebSocketServer({ noServer: true, maxPayload: 8192, perMessageDeflate: false });
+
+const viewers = new Set();
+let device = null;
+let current = null;
 let history = [];
 let events = [];
 let lastTelemetryAt = 0;
+let eventSeq = 0;
+const ipHits = new Map();
 
-const send = (ws, data) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data)); };
-const equal = (a, b) => {
-  if (!a || !b) return false;
-  const aa = Buffer.from(a); const bb = Buffer.from(b);
-  return aa.length === bb.length && timingSafeEqual(aa, bb);
-};
-const connected = () => mode === "demo" || !!deviceSocket;
-function view() {
-  return { type: "snapshot", mode, deviceConnected: connected(), stale: mode === "device" && Date.now() - lastTelemetryAt > 5000, telemetry: latest, history, events };
+const safeText = (v, max = 100) =>
+  String(v ?? "").replace(/[\u0000-\u001F\u007F]/g, " ").slice(0, max);
+const finiteOrNull = v => typeof v === "number" && Number.isFinite(v) ? v : null;
+const bool = v => v === true;
+const bounded = (n, min, max, def = 0) =>
+  typeof n === "number" && Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : def;
+
+function takeIpSlot(req, limit, windowMs = 60000) {
+  const ip = req.socket.remoteAddress || "unknown";
+  const now = Date.now();
+  if (ipHits.size > 500) {
+    for (const [key, v] of ipHits) if (v.until <= now) ipHits.delete(key);
+  }
+  const v = ipHits.get(ip) || { until: now + windowMs, count: 0 };
+  if (v.until <= now) { v.until = now + windowMs; v.count = 0; }
+  v.count++;
+  ipHits.set(ip, v);
+  return v.count <= limit;
 }
-function broadcast() { const payload = view(); clients.forEach(client => send(client, payload)); }
-function ingest(payload) {
-  latest = payload;
+function addEvent(level, message) {
+  events.unshift({
+    id: String(++eventSeq),
+    timestamp: new Date().toISOString(),
+    level,
+    message: safeText(message, 160)
+  });
+  events = events.slice(0, MAX_EVENTS);
+}
+function isDeviceConnected() {
+  return device !== null && device.readyState === WebSocket.OPEN;
+}
+function isStale() {
+  return !lastTelemetryAt || !isDeviceConnected() || (Date.now() - lastTelemetryAt > SAMPLE_STALE_MS);
+}
+function view() {
+  return {
+    type: "snapshot",
+    deviceConnected: isDeviceConnected(),
+    stale: isStale(),
+    telemetry: current,
+    history,
+    events
+  };
+}
+function send(ws, payload) {
+  if (ws.readyState !== WebSocket.OPEN) return;
+  if (ws.bufferedAmount > 256 * 1024) { ws.terminate(); return; }
+  ws.send(JSON.stringify(payload));
+}
+function broadcast() {
+  const payload = view();
+  for (const ws of viewers) send(ws, payload);
+}
+function validateTelemetry(t) {
+  return !!t && typeof t === "object" && !Array.isArray(t)
+    && t.schemaVersion === 1
+    && typeof t.deviceId === "string" && /^[a-zA-Z0-9_-]{1,32}$/.test(t.deviceId)
+    && typeof t.batchId === "string" && t.batchId.length <= 36
+    && typeof t.state === "string" && STATES.has(t.state)
+    && (t.temperature === null || (typeof t.temperature === "number" && Number.isFinite(t.temperature) && t.temperature >= -50 && t.temperature <= 150))
+    && typeof t.objective === "number" && Number.isFinite(t.objective) && t.objective > 0 && t.objective <= 150
+    && typeof t.tolerance === "number" && Number.isFinite(t.tolerance) && t.tolerance >= 0 && t.tolerance <= 40
+    && typeof t.durationMs === "number" && Number.isFinite(t.durationMs) && t.durationMs > 0 && t.durationMs <= 86400000
+    && typeof t.remainingMs === "number" && Number.isFinite(t.remainingMs) && t.remainingMs >= 0 && t.remainingMs <= t.durationMs
+    && typeof t.positionOK === "boolean"
+    && typeof t.pt100Valid === "boolean"
+    && typeof t.motorPermit === "boolean"
+    && typeof t.alarm === "boolean";
+}
+function normalize(t) {
+  return {
+    schemaVersion: 1, deviceId: t.deviceId, bootId: safeText(t.bootId || "", 32),
+    batchId: safeText(t.batchId, 36),
+    timestamp: new Date().toISOString(), source: "esp32",
+    state: t.state, previousState: safeText(t.previousState || "", 48),
+    stageMessage: safeText(t.stageMessage || "", 160),
+    temperature: finiteOrNull(t.temperature),
+    lastGoodTemperature: finiteOrNull(t.lastGoodTemperature),
+    objective: t.objective, tolerance: t.tolerance,
+    minTemperature: t.objective - t.tolerance,
+    durationMs: t.durationMs, remainingMs: t.remainingMs,
+    counting: bool(t.counting), awaitingConfirmation: bool(t.awaitingConfirmation),
+    progress: bounded(t.progress, 0, 100),
+    positionOK: t.positionOK, gpio27: t.gpio27 === 0 || t.gpio27 === 1 ? t.gpio27 : null,
+    pt100Valid: t.pt100Valid, raw: bounded(t.raw, 0, 32767), maxFault: safeText(t.maxFault || "0x00", 8),
+    consecutiveFaults: bounded(t.consecutiveFaults, 0, 255), faultLimit: bounded(t.faultLimit, 1, 255, 50),
+    faultReason: safeText(t.faultReason || "NINGUNO", 110),
+    authorized: bool(t.authorized), startRequested: bool(t.startRequested),
+    motorPermit: t.motorPermit, alarm: t.alarm,
+    uptimeSec: bounded(t.uptimeSec, 0, 4294967295)
+  };
+}
+function ingest(input) {
+  const sample = normalize(input);
+  if (current && (current.batchId !== sample.batchId || current.bootId !== sample.bootId)) {
+    history = [];
+    events = [];
+    addEvent("info", "Nuevo ciclo detectado: " + sample.batchId);
+  }
+  if (!current || current.state !== sample.state) {
+    addEvent(sample.state === "FALLO" ? "error" : "info", "Estado: " + sample.state.replace(/_/g, " "));
+  }
+  if (current && current.alarm !== sample.alarm) addEvent(sample.alarm ? "warning" : "info", sample.alarm ? "Alarma activada" : "Alarma desactivada");
+  if (current && current.positionOK !== sample.positionOK) addEvent(!sample.positionOK ? "warning" : "info", sample.positionOK ? "Posición restablecida" : "Posición insegura");
+  if (current && current.pt100Valid !== sample.pt100Valid) addEvent(!sample.pt100Valid ? "error" : "info", sample.pt100Valid ? "PT100 recuperada" : "PT100 inválida");
+  current = sample;
   lastTelemetryAt = Date.now();
-  history.push({ time: latest.timestamp, temperature: latest.temperature, objective: latest.objective, minimum: latest.minTemperature });
-  history = history.slice(-180);
-  if (Array.isArray(latest.events)) events = latest.events.slice(0, 40);
+  if (sample.temperature !== null && sample.pt100Valid) {
+    history.push({ time: sample.timestamp, temperature: sample.temperature,
+      objective: sample.objective, minimum: sample.minTemperature });
+    history = history.slice(-MAX_HISTORY);
+  }
   broadcast();
 }
-function validTelemetry(t) {
-  return t && typeof t === "object" && !Array.isArray(t)
-    && typeof t.deviceId === "string" && t.deviceId.length <= 64
-    && typeof t.state === "string" && t.state.length <= 64
-    && Number.isFinite(t.temperature) && t.temperature >= -50 && t.temperature <= 200
-    && Number.isFinite(t.objective) && t.objective >= 0 && t.objective <= 150
-    && Number.isFinite(t.remainingMs) && t.remainingMs >= 0
-    && Number.isFinite(t.durationMs) && t.durationMs > 0
-    && typeof t.positionOK === "boolean";
-}
-function normalizeDevice(t) {
-  const fields = ["schemaVersion","deviceId","batchId","state","previousState","stageMessage","temperature","lastGoodTemperature","objective","tolerance","minTemperature","remainingMs","durationMs","counting","awaitingConfirmation","progress","positionOK","gpio27","pt100Valid","raw","maxFault","consecutiveFaults","faultLimit","faultReason","authorized","startRequested","motorPermit","alarm","uptimeSec"];
-  const safe = {};
-  for (const key of fields) if (t[key] !== undefined) safe[key] = t[key];
-  return { ...safe, timestamp: new Date().toISOString(), source: "esp32", events: Array.isArray(t.events) ? t.events.slice(0, 15).map(e => ({ id: String(e.id || randomUUID()).slice(0, 64), timestamp: new Date().toISOString(), level: ["info","warning","error"].includes(e.level) ? e.level : "info", message: String(e.message || "").slice(0, 180) })) : [] };
-}
-app.get("/api/health", (_req, res) => res.json({ ok: true, service: "scp100-backend", mode, deviceConnected: connected(), lastTelemetryAt: lastTelemetryAt ? new Date(lastTelemetryAt).toISOString() : null }));
+app.use("/api", (req, res, next) => {
+  if (!takeIpSlot(req, 180)) return res.status(429).json({ error: "Too many requests" });
+  next();
+});
+app.get("/api/health", (_req, res) => res.json({
+  ok: true, service: "scp100-backend", deviceConnected: isDeviceConnected(),
+  stale: isStale(), lastTelemetryAt: lastTelemetryAt ? new Date(lastTelemetryAt).toISOString() : null
+}));
 app.get("/api/telemetry", (_req, res) => res.json(view()));
+app.use((_req, res) => res.status(404).json({ error: "Not found" }));
+
+function rejectUpgrade(socket, code = 403, reason = "Forbidden") {
+  if (!socket.destroyed) socket.end("HTTP/1.1 " + code + " " + reason + "\r\nConnection: close\r\n\r\n");
+}
+function constantTimeMatch(supplied) {
+  if (!deviceEnabled || typeof supplied !== "string") return false;
+  const a = Buffer.from(supplied); const b = Buffer.from(token);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 server.on("upgrade", (req, socket, head) => {
-  let url;
-  try { url = new URL(req.url, "http://localhost"); } catch { socket.destroy(); return; }
-  if (url.pathname === "/ws/dashboard") {
-    const origin = req.headers.origin;
-    if (origin && !allowedOrigins.includes(origin)) { socket.write("HTTP/1.1 403 Forbidden\r\n\r\n"); socket.destroy(); return; }
+  if (!takeIpSlot(req, 60)) return rejectUpgrade(socket, 429, "Too Many Requests");
+  let pathname;
+  try { pathname = new URL(req.url, "http://localhost").pathname; }
+  catch { return rejectUpgrade(socket, 400, "Bad Request"); }
+  if (pathname === "/ws/dashboard") {
+    if (!allowedOrigins.includes(req.headers.origin || "")) return rejectUpgrade(socket);
+    if (viewers.size >= MAX_DASHBOARDS) return rejectUpgrade(socket, 503, "Service Unavailable");
     dashboardWss.handleUpgrade(req, socket, head, ws => dashboardWss.emit("connection", ws));
     return;
   }
-  if (url.pathname === "/ws/esp32" && mode === "device") {
-    const token = process.env.ESP32_TOKEN;
-    const supplied = req.headers["x-device-token"] || url.searchParams.get("token");
-    if (!token || token === "replace-with-a-long-random-secret" || !equal(token, supplied)) {
-      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n"); socket.destroy(); return;
-    }
+  if (pathname === "/ws/esp32") {
+    if (!deviceEnabled) return rejectUpgrade(socket, 503, "Service Unavailable");
+    if (!constantTimeMatch(req.headers["x-device-token"])) return rejectUpgrade(socket, 401, "Unauthorized");
+    // A single ESP32 is supported, to prevent unknown devices from replacing the real source.
+    if (isDeviceConnected()) return rejectUpgrade(socket, 409, "Conflict");
     deviceWss.handleUpgrade(req, socket, head, ws => deviceWss.emit("connection", ws));
     return;
   }
-  socket.write("HTTP/1.1 404 Not Found\r\n\r\n"); socket.destroy();
+  rejectUpgrade(socket, 404, "Not Found");
 });
 dashboardWss.on("connection", ws => {
-  clients.add(ws); send(ws, view());
-  ws.on("close", () => clients.delete(ws));
-  ws.on("message", () => send(ws, { type: "error", message: "Solo lectura" }));
+  ws.isAlive = true;
+  viewers.add(ws);
+  ws.on("pong", () => { ws.isAlive = true; });
+  ws.on("close", () => viewers.delete(ws));
+  ws.on("message", () => ws.close(1008, "Read only"));
+  send(ws, view());
 });
 deviceWss.on("connection", ws => {
-  if (deviceSocket && deviceSocket.readyState === WebSocket.OPEN) deviceSocket.close(1000, "Replaced");
-  deviceSocket = ws; broadcast();
-  ws.on("message", data => {
-    if (data.length > 16384) { ws.close(1009, "Payload too large"); return; }
+  ws.isAlive = true;
+  device = ws;
+  let lastSampleAt = 0;
+  let errors = 0;
+  ws.on("pong", () => { ws.isAlive = true; });
+  ws.on("message", (data, isBinary) => {
+    if (isBinary || data.length > 8192) return ws.close(1009, "Payload too large");
+    const now = Date.now();
+    if (now - lastSampleAt < MESSAGE_INTERVAL_MS) return ws.close(1008, "Rate limit");
+    lastSampleAt = now;
     try {
       const parsed = JSON.parse(data.toString());
-      if (!validTelemetry(parsed)) { send(ws, { type: "error", message: "Invalid telemetry payload" }); return; }
-      ingest(normalizeDevice(parsed));
-      send(ws, { type: "ack", timestamp: new Date().toISOString() });
-    } catch { send(ws, { type: "error", message: "Malformed JSON" }); }
+      if (!validateTelemetry(parsed)) throw new Error("Invalid shape");
+      errors = 0;
+      ingest(parsed);
+    } catch {
+      if (++errors >= 3) ws.close(1008, "Invalid telemetry");
+    }
   });
-  ws.on("close", () => { if (deviceSocket === ws) { deviceSocket = null; broadcast(); } });
-});
-const heartbeat = setInterval(() => {
-  for (const ws of [...clients, deviceSocket].filter(Boolean)) {
-    if (ws.isAlive === false) { ws.terminate(); continue; }
-    ws.isAlive = false; ws.ping();
-  }
+  ws.on("close", () => {
+    if (device === ws) {
+      device = null;
+      addEvent("warning", "ESP32 desconectada");
+      broadcast();
+    }
+  });
+  addEvent("info", "ESP32 conectada");
   broadcast();
+});
+
+let priorStale = true;
+const heartbeat = setInterval(() => {
+  for (const ws of [...viewers, device].filter(Boolean)) {
+    if (ws.isAlive === false) { ws.terminate(); continue; }
+    ws.isAlive = false;
+    ws.ping();
+  }
+  const nowStale = isStale();
+  if (priorStale !== nowStale) { priorStale = nowStale; broadcast(); }
 }, 5000);
-for (const wss of [dashboardWss, deviceWss]) wss.on("connection", ws => { ws.isAlive = true; ws.on("pong", () => { ws.isAlive = true; }); });
-let simInterval;
-if (mode === "demo") {
-  ingest(simulator.next());
-  simInterval = setInterval(() => ingest(simulator.next()), 1000);
+server.listen(port, process.env.HOST || "0.0.0.0", () => {
+  console.log("SCP-100 real telemetry listening at " + port);
+  if (!deviceEnabled) console.warn("ESP32_TOKEN not configured; /ws/esp32 is disabled until a strong token is set.");
+});
+function shutdown() {
+  clearInterval(heartbeat);
+  for (const ws of viewers) ws.close(1001, "Server shutdown");
+  device?.close(1001, "Server shutdown");
+  server.close(() => process.exit(0));
 }
-server.listen(port, process.env.HOST || "0.0.0.0", () => console.log(`SCP-100 backend http://localhost:${port} | mode=${mode}`));
-function shutdown() { clearInterval(heartbeat); clearInterval(simInterval); server.close(() => process.exit(0)); }
-process.on("SIGTERM", shutdown); process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
