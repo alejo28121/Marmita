@@ -18,8 +18,8 @@ const STAGES = [
 ];
 const fallback = {
   state: "SIN_DATOS", previousState: "-", stageMessage: "Esperando telemetría",
-  temperature: 0, lastGoodTemperature: 0, objective: 38, tolerance: 8, minTemperature: 30,
-  durationMs: 120000, remainingMs: 120000, counting: false, awaitingConfirmation: false,
+  temperature: null, lastGoodTemperature: null, objective: null, tolerance: null, minTemperature: null,
+  durationMs: 0, remainingMs: 0, counting: false, awaitingConfirmation: false,
   progress: 0, positionOK: false, gpio27: "-", pt100Valid: false,
   raw: 0, maxFault: "0x00", consecutiveFaults: 0, faultLimit: 50, faultReason: "NINGUNO",
   authorized: false, startRequested: false, motorPermit: false, alarm: false, batchId: "—", deviceId: "SCP-100", uptimeSec: 0, source: "demo"
@@ -128,10 +128,14 @@ function App() {
   useEffect(() => { const id = setInterval(() => setTick(x => x + 1), 1000); return () => clearInterval(id); }, []);
   useEffect(() => { document.documentElement.dataset.theme = dark ? "dark" : "light"; }, [dark]);
   const t = snapshot?.telemetry || fallback;
+  const hasReading = !!snapshot?.telemetry;
+  const temperatureText = Number.isFinite(t.temperature) ? Number(t.temperature).toFixed(1) + "°" : "—";
+  const objectiveText = Number.isFinite(t.objective) ? Number(t.objective).toFixed(1) + " °C" : "—";
+  const minimumText = Number.isFinite(t.minTemperature) ? Number(t.minTemperature).toFixed(1) + " °C" : "—";
   const online = connection === "online";
-  const deviceOnline = snapshot?.deviceConnected && !snapshot?.stale;
+  const deviceOnline = !!snapshot?.deviceConnected && !snapshot?.stale;
   const elapsedSec = Math.max(0, ((t.durationMs || 1) - (t.remainingMs || 0)) / 1000);
-  const timeProgress = 100 * elapsedSec / Math.max(1, (t.durationMs || 1) / 1000);
+  const timeProgress = t.durationMs > 0 ? 100 * elapsedSec / (t.durationMs / 1000) : 0;
   const tempProgress = clamp(100 * t.temperature / Math.max(1, t.objective), 0, 100);
   const realProgress = clamp(t.progress ?? (t.state === "FINALIZADO" ? 100 : 0), 0, 100);
   const stateIsAlarm = t.alarm || t.state === "FALLO";
@@ -144,7 +148,7 @@ function App() {
       <div className="sidebar-caption">NAVEGACIÓN</div>
       <nav className="side-nav"><a className="active" href="#overview"><LayoutDashboard size={18} /> Panel general</a><a href="#analysis"><Activity size={18} /> Analítica</a><a href="#process"><Layers3 size={18} /> Proceso</a><a href="#system"><Cpu size={18} /> Diagnóstico</a></nav>
       <div className="sidebar-spacer" />
-      <div className="device-mini"><div className="device-mini-top"><span className="device-icon"><Cpu size={18}/></span><StatusPill ok={deviceOnline} label={snapshot?.mode === "demo" ? "Simulador" : deviceOnline ? "En línea" : "Sin dispositivo"} /></div><strong>Marmita de 100 L</strong><small>Unidad de pasteurización</small><span className="device-mini-id">{t.deviceId || "SCP-100"}</span></div>
+      <div className="device-mini"><div className="device-mini-top"><span className="device-icon"><Cpu size={18}/></span><StatusPill ok={deviceOnline} label={deviceOnline ? "En línea" : "Sin dispositivo"} /></div><strong>Marmita de 100 L</strong><small>Unidad de pasteurización</small><span className="device-mini-id">{t.deviceId || "SCP-100"}</span></div>
       <div className="sidebar-footer"><ShieldCheck size={16} /> Monitoreo de solo lectura</div>
     </aside>
 
@@ -172,40 +176,40 @@ function App() {
           </div>
         </motion.div>
 
-        {snapshot?.mode === "demo" && <div className="demo-banner"><Signal size={16}/><span><strong>Modo demostración activo.</strong> Los datos son simulados; ninguna ESP32 está conectada.</span><span className="demo-timer">Actualización cada 1 s</span></div>}
+        
         {!online && <div className="disconnect-banner"><WifiOff size={16}/> No hay conexión con el backend. Los valores visibles pueden estar desactualizados.</div>}
-        {snapshot?.mode === "device" && !deviceOnline && <div className="disconnect-banner"><WifiOff size={16}/> Esperando telemetría de ESP32; todos los valores son de lectura y no controlan el equipo.</div>}
+        {!deviceOnline && <div className="disconnect-banner"><WifiOff size={16}/> {hasReading ? "ESP32 desconectada o datos desactualizados. Última muestra histórica, no en vivo." : "Esperando datos reales de la ESP32. No hay telemetría disponible."} El panel solo monitorea: no controla el equipo.</div>}
 
         <div className="section-label"><span>INDICADORES PRINCIPALES</span><span className="section-rule" /></div>
         <div className="gauge-grid">
           <Card className="gauge-card" delay={.06}>
             <CardHeading icon={Thermometer} title="Temperatura actual" extra={<span className="small-link">PT100 / MAX31865</span>} />
-            <Ring value={tempProgress} main={`${Number(t.temperature).toFixed(1)}°`} sub="CELSIUS" color="#65b7ff" caption="Temperatura del producto"/>
-            <div className="gauge-meta"><div><small>OBJETIVO</small><strong>{Number(t.objective).toFixed(1)} °C</strong></div><div><small>MÍNIMO</small><strong>{Number(t.minTemperature).toFixed(1)} °C</strong></div></div>
+            <Ring value={tempProgress} main={temperatureText} sub="CELSIUS" color="#65b7ff" caption={hasReading ? "Temperatura del producto" : "Esperando PT100"}/>
+            <div className="gauge-meta"><div><small>OBJETIVO</small><strong>{objectiveText}</strong></div><div><small>MÍNIMO</small><strong>{minimumText}</strong></div></div>
           </Card>
           <Card className="gauge-card" delay={.11}>
             <CardHeading icon={Timer} title="Tiempo de mantenimiento" extra={<span className="small-link">{t.counting ? "En curso" : "En pausa"}</span>} />
-            <Ring value={timeProgress} main={timeText(t.remainingMs)} sub="RESTANTE" color="#58cbb4" caption="Temporizador acumulativo"/>
-            <div className="gauge-meta"><div><small>DURACIÓN TOTAL</small><strong>{timeText(t.durationMs)}</strong></div><div><small>AVANCE</small><strong>{Math.round(timeProgress)} %</strong></div></div>
+            <Ring value={timeProgress} main={hasReading ? timeText(t.remainingMs) : "—"} sub="RESTANTE" color="#58cbb4" caption={hasReading ? "Temporizador acumulativo" : "Sin temporizador recibido"}/>
+            <div className="gauge-meta"><div><small>DURACIÓN TOTAL</small><strong>{hasReading ? timeText(t.durationMs) : "—"}</strong></div><div><small>AVANCE</small><strong>{Math.round(timeProgress)} %</strong></div></div>
           </Card>
           <Card className="gauge-card" delay={.16}>
             <CardHeading icon={Layers3} title="Avance del proceso" extra={<span className="small-link">Ciclo actual</span>} />
-            <Ring value={realProgress} main={`${Math.round(realProgress)}%`} sub="COMPLETADO" color="#b39aff" caption={labels[t.state] || t.state}/>
+            <Ring value={realProgress} main={hasReading ? `${Math.round(realProgress)}%` : "—"} sub="COMPLETADO" color="#b39aff" caption={labels[t.state] || t.state}/>
             <div className="gauge-meta"><div><small>ETAPA</small><strong className="truncate">{labels[t.state] || t.state}</strong></div><div><small>LOTE</small><strong>{t.batchId || "—"}</strong></div></div>
           </Card>
         </div>
 
         <div className="metric-grid">
-          <Card delay={.19}><Metric label="Sensor de posición" value={t.positionOK ? "Posición correcta" : "Posición insegura"} icon={ShieldCheck} description={`Entrada GPIO27 · ${t.gpio27}`} tone={t.positionOK ? "green" : "orange"} /></Card>
-          <Card delay={.22}><Metric label="Permiso del motor" value={t.motorPermit ? "Habilitado" : "Deshabilitado"} icon={Zap} description={`Marcha solicitada: ${t.startRequested ? "Sí" : "No"}`} tone={t.motorPermit ? "green" : ""} /></Card>
-          <Card delay={.25}><Metric label="Estado de alarma" value={t.alarm ? "Alarma activa" : "Sin alarmas"} icon={Bell} description={t.alarm ? "Requiere atención" : "Sin alerta en curso"} tone={t.alarm ? "orange" : "green"} /></Card>
-          <Card delay={.28}><Metric label="Estado de PT100" value={t.pt100Valid ? "Lectura válida" : "Sin lectura válida"} icon={Gauge} description={`${t.consecutiveFaults ?? 0} / ${t.faultLimit ?? 50} fallos`} tone={t.pt100Valid ? "green" : "orange"} /></Card>
+          <Card delay={.19}><Metric label="Sensor de posición" value={!hasReading ? "Sin datos" : t.positionOK ? "Posición correcta" : "Posición insegura"} icon={ShieldCheck} description={`Entrada GPIO27 · ${t.gpio27}`} tone={t.positionOK ? "green" : "orange"} /></Card>
+          <Card delay={.22}><Metric label="Permiso del motor" value={!hasReading ? "Sin datos" : t.motorPermit ? "Habilitado" : "Deshabilitado"} icon={Zap} description={`Marcha solicitada: ${t.startRequested ? "Sí" : "No"}`} tone={t.motorPermit ? "green" : ""} /></Card>
+          <Card delay={.25}><Metric label="Estado de alarma" value={!hasReading ? "Sin datos" : t.alarm ? "Alarma activa" : "Sin alarmas"} icon={Bell} description={t.alarm ? "Requiere atención" : "Sin alerta en curso"} tone={t.alarm ? "orange" : "green"} /></Card>
+          <Card delay={.28}><Metric label="Estado de PT100" value={!hasReading ? "Sin datos" : t.pt100Valid ? "Lectura válida" : "Sin lectura válida"} icon={Gauge} description={`${t.consecutiveFaults ?? 0} / ${t.faultLimit ?? 50} fallos`} tone={t.pt100Valid ? "green" : "orange"} /></Card>
         </div>
 
         <div className="dashboard-columns" id="analysis">
           <Card className="chart-card" delay={.31}>
             <CardHeading icon={Activity} title="Histórico de temperatura" extra={<span className="small-link">Últimas 180 muestras</span>} />
-            <div className="chart-summary"><div><span>LECTURA ACTUAL</span><strong>{Number(t.temperature).toFixed(2)} <small>°C</small></strong></div><div className="chart-legends"><span><i className="legend-blue"/>Medición</span><span><i className="legend-green"/>Objetivo</span><span><i className="legend-orange"/>Límite inferior</span></div></div>
+            <div className="chart-summary"><div><span>LECTURA ACTUAL</span><strong>{Number.isFinite(t.temperature) ? Number(t.temperature).toFixed(2) : "—"} <small>°C</small></strong></div><div className="chart-legends"><span><i className="legend-blue"/>Medición</span><span><i className="legend-green"/>Objetivo</span><span><i className="legend-orange"/>Límite inferior</span></div></div>
             <TelemetryChart history={snapshot?.history} objective={t.objective} minimum={t.minTemperature} />
           </Card>
           <Card className="events-card" delay={.34}>
@@ -223,7 +227,7 @@ function App() {
             <div id="system"><CardHeading icon={Cpu} title="Diagnóstico del controlador" extra={<StatusPill ok={t.pt100Valid} label={t.pt100Valid ? "Normal" : "Atención"} />} /></div>
             <div className="diagnostics-grid">
               <Field label="Modelo / controlador">{t.deviceId || "SCP-100"}</Field>
-              <Field label="Origen de los datos">{snapshot?.mode === "demo" ? "Simulador" : "ESP32"}</Field>
+              <Field label="Origen de los datos">{hasReading ? "ESP32 real" : "Sin conexión"}</Field>
               <Field label="Última muestra">{formatClock(t.timestamp)}</Field>
               <Field label="Tiempo encendido">{Math.floor((t.uptimeSec || 0) / 60)} min</Field>
               <Field label="Valor RAW" code>{t.raw ?? "—"}</Field>
