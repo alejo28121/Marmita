@@ -256,6 +256,13 @@ deviceWss.on("connection", ws => {
   ws.on("error", err => {
     console.warn("[WS/ESP32] Error de trama: " + safeText(err.code || err.message, 80));
   });
+  let loggedClientPing = false;
+  ws.on("ping", () => {
+    if (!loggedClientPing) {
+      loggedClientPing = true;
+      console.info("[WS/ESP32] Ping de cliente recibido");
+    }
+  });
   ws.on("pong", () => { ws.isAlive = true; });
   ws.on("message", (data, isBinary) => {
     if (isBinary || data.length > 8192) {
