@@ -232,6 +232,7 @@ dashboardWss.on("connection", ws => {
 deviceWss.on("connection", ws => {
   ws.isAlive = true;
   device = ws;
+  ws.connectedOrLastDataAt = Date.now();
   let lastSampleAt = 0;
   let errors = 0;
   ws.on("pong", () => { ws.isAlive = true; });
@@ -256,6 +257,7 @@ deviceWss.on("connection", ws => {
         throw new Error("Invalid shape");
       }
       errors = 0;
+      ws.connectedOrLastDataAt = Date.now();
       ingest(parsed);
     } catch (error) {
       errors++;
@@ -280,11 +282,21 @@ deviceWss.on("connection", ws => {
 });
 
 let priorStale = true;
+const DEVICE_IDLE_TIMEOUT_MS = 20000;
 const heartbeat = setInterval(() => {
-  for (const ws of [...viewers, device].filter(Boolean)) {
+  // Los navegadores siguen usando ping/pong, pero la ESP32 se supervisa
+  // mediante sus muestras (1 por segundo). Esto evita desconexiones falsas
+  // por respuestas pong retrasadas durante TLS/Wi-Fi.
+  for (const ws of viewers) {
     if (ws.isAlive === false) { ws.terminate(); continue; }
     ws.isAlive = false;
     ws.ping();
+  }
+  if (device && device.readyState === WebSocket.OPEN) {
+    if (Date.now() - device.connectedOrLastDataAt > DEVICE_IDLE_TIMEOUT_MS) {
+      console.warn("[WS/ESP32] Sin telemetria durante 20 s; terminando sesion inactiva");
+      device.terminate();
+    }
   }
   const nowStale = isStale();
   if (priorStale !== nowStale) { priorStale = nowStale; broadcast(); }
