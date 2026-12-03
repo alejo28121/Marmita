@@ -1,5 +1,6 @@
 
 #include <Arduino.h>
+#include <time.h>
 #include <WiFi.h>
 #include <WebSocketsClient.h>
 #include <freertos/FreeRTOS.h>
@@ -75,6 +76,10 @@ constexpr float OFFSET_C = 5.4f;
 WebSocketsClient telemetryWs;
 bool telemetryWsConfigured = false;
 bool telemetryWsConnected = false;
+bool telemetryConfigFailed = false;
+bool telemetryNtpStarted = false;
+bool telemetryWiFiWasUp = false;
+uint32_t telemetryNtpLastLog = 0;
 uint32_t telemetryLastSend = 0;
 uint32_t telemetryLastWifiAttempt = 0;
 uint32_t telemetryLastWsTick = 0;
@@ -1119,28 +1124,41 @@ float telemetryProgress() {
 }
 
 void telemetryEvent(WStype_t type, uint8_t* payload, size_t length) {
-  (void)payload;
-  (void)length;
   if (type == WStype_CONNECTED) {
     telemetryWsConnected = true;
-    Serial.println("[WS] Canal de telemetria conectado");
+    Serial.println("[WS] CONECTADO con Render");
   } else if (type == WStype_DISCONNECTED) {
     telemetryWsConnected = false;
-    Serial.println("[WS] Telemetria desconectada");
+    Serial.printf("[WS] Desconectado; WiFi=%s, heap=%lu\n",
+      WiFi.status() == WL_CONNECTED ? "OK" : "SIN RED",
+      (unsigned long)ESP.getFreeHeap());
+  } else if (type == WStype_ERROR) {
+    Serial.print("[WS] Error WebSocket");
+    if (payload && length) {
+      Serial.print(": ");
+      const size_t limit = length < 140 ? length : 140;
+      for (size_t i = 0; i < limit; ++i) {
+        const uint8_t c = payload[i];
+        Serial.write((c >= 32 && c <= 126) ? c : '.');
+      }
+    }
+    Serial.println();
   }
-  // No se procesan comandos entrantes por WebSocket.
+  // El dispositivo nunca ejecuta comandos de la red.
 }
 
 void iniciarTelemetria() {
-  // No se inicia si falta una credencial; no se modifica el proceso.
-  if (strlen(WIFI_SSID) == 0 || strlen(ESP32_TOKEN) < 32 || strlen(ESP32_TOKEN) > 160 ||
-      strlen(WS_HOST) == 0) {
-    Serial.println("[WS] Configuracion incompleta, telemetria deshabilitada");
+  if (strlen(WIFI_SSID) == 0 || strlen(ESP32_TOKEN) < 32 ||
+      strlen(ESP32_TOKEN) > 160 || strlen(WS_HOST) == 0) {
+    Serial.println("[WS] Configuracion invalida: WiFi, host o token");
+    telemetryConfigFailed = true;
     return;
   }
 #if TELEMETRY_TLS
-  if (strlen(WS_CA_CERT) < 100) {
-    Serial.println("[WS] Falta CA del servidor para WSS; no se conecta inseguro");
+  if (strlen(WS_CA_CERT) < 100 ||
+      strstr(WS_CA_CERT, "BEGIN CERTIFICATE") == nullptr) {
+    Serial.println("[WS] Certificado CA ausente o incompleto");
+    telemetryConfigFailed = true;
     return;
   }
 #endif
@@ -1149,27 +1167,55 @@ void iniciarTelemetria() {
   static char headers[220];
   snprintf(headers, sizeof(headers), "x-device-token: %s\r\n", ESP32_TOKEN);
   telemetryWs.setExtraHeaders(headers);
+  Serial.printf("[WS] Conectando a %s:%u%s (TLS=%d)\n",
+    WS_HOST, (unsigned)WS_PORT, WS_PATH, (int)TELEMETRY_TLS);
 #if TELEMETRY_TLS
   telemetryWs.beginSslWithCA(WS_HOST, WS_PORT, WS_PATH, WS_CA_CERT);
 #else
   telemetryWs.begin(WS_HOST, WS_PORT, WS_PATH);
-  Serial.println("[WS] ATENCION: WS sin TLS; usar solo en LAN confiable");
+  Serial.println("[WS] ADVERTENCIA: Sin TLS, solo LAN protegida");
 #endif
   telemetryWsConfigured = true;
 }
 
 void telemetryWiFiLoop() {
   if (WiFi.status() == WL_CONNECTED) {
-    if (!telemetryWsConfigured) iniciarTelemetria();
+    if (!telemetryWiFiWasUp) {
+      telemetryWiFiWasUp = true;
+      Serial.print("[NET] WiFi conectado. IP: ");
+      Serial.println(WiFi.localIP());
+    }
+#if TELEMETRY_TLS
+    if (!telemetryNtpStarted) {
+      configTime(0, 0, "pool.ntp.org", "time.google.com");
+      telemetryNtpStarted = true;
+      Serial.println("[NET] Sincronizando UTC por NTP para TLS");
+    }
+    const time_t utc = time(nullptr);
+    if (utc < 1735689600) {
+      if (millis() - telemetryNtpLastLog >= 10000UL) {
+        telemetryNtpLastLog = millis();
+        Serial.println("[NET] Aun sin hora valida; WSS en espera");
+      }
+      return;
+    }
+#endif
+    if (!telemetryWsConfigured && !telemetryConfigFailed) iniciarTelemetria();
     return;
+  }
+  if (telemetryWiFiWasUp) {
+    Serial.println("[NET] WiFi perdido; reconectando");
+    telemetryWiFiWasUp = false;
   }
   telemetryWsConnected = false;
   const uint32_t now = millis();
   if (now - telemetryLastWifiAttempt < 15000UL) return;
   telemetryLastWifiAttempt = now;
   if (WiFi.getMode() == WIFI_OFF) WiFi.mode(WIFI_STA);
+  Serial.println("[NET] Intentando WiFi...");
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 }
+
 
 void publicarTelemetria() {
   if (telemetryQueue == nullptr) return;
