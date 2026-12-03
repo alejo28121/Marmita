@@ -240,7 +240,22 @@ deviceWss.on("connection", ws => {
   let lastSampleAt = 0;
   let errors = 0;
   let samplesReceived = 0;
+  let rawBytesReceived = 0;
   const connectedAt = Date.now();
+  // Diagnostico temporal: los WebSocket frames llegan aqui ya descifrados
+  // por el proxy HTTPS de Render. No registrar payloads ni credenciales.
+  ws._socket.on("data", chunk => {
+    rawBytesReceived += chunk.length;
+    if (rawBytesReceived === chunk.length) {
+      console.info("[WS/ESP32] Primeros bytes recibidos del socket: " + chunk.length);
+    }
+  });
+  ws._socket.on("error", err => {
+    console.warn("[WS/ESP32] Error de socket: " + safeText(err.code || err.message, 80));
+  });
+  ws.on("error", err => {
+    console.warn("[WS/ESP32] Error de trama: " + safeText(err.code || err.message, 80));
+  });
   ws.on("pong", () => { ws.isAlive = true; });
   ws.on("message", (data, isBinary) => {
     if (isBinary || data.length > 8192) {
@@ -282,7 +297,8 @@ deviceWss.on("connection", ws => {
     console.warn("[WS/ESP32] Conexion cerrada codigo=" + code +
       " motivo=" + safeText(reason.toString(), 80) +
       " duracion=" + Math.round((Date.now() - connectedAt) / 1000) +
-      "s muestras=" + samplesReceived);
+      "s muestras=" + samplesReceived +
+      " bytesSocket=" + rawBytesReceived);
     if (device === ws) {
       device = null;
       addEvent("warning", "ESP32 desconectada");
