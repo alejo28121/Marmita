@@ -1,88 +1,91 @@
-# SCP-100 — Dashboard de marmita
+# SCP-100 · Telemetría real de marmita
 
-Panel de monitoreo en tiempo real para el secuenciador de calentamiento y pasteurización de leche.
+Panel industrial **de solo lectura** para supervisar la secuencia de calentamiento y pasteurización de leche con ESP32. **Sin simulador, sin login y sin comandos remotos.** Si la ESP32 no está conectada, el dashboard muestra "sin datos" y no inventa temperaturas.
 
-## Stack
-- Frontend: React + Vite + Motion (`motion/react`) + Lucide React + Recharts.
-- Backend: Express + WebSocket (`ws`), modo simulador y modo dispositivo.
-- Base de datos: todavía no se necesita. La gráfica mantiene 180 muestras en memoria. Supabase PostgreSQL queda previsto para históricos persistentes de lotes.
+## Arquitectura
 
-## Iniciar en local
-Necesitas Node.js 20.19+ o 22.12+ y npm.
+```text
+ESP32 (PT100, GPIO27, pulsadores, estados)
+       └── WiFi / WebSocket protegido (/ws/esp32) ──> Express + ws
+                                                      ├── /api/health
+                                                      ├── /api/telemetry
+                                                      └── /ws/dashboard ──> React, Motion, Recharts
+```
+
+- `frontend/`: React + Vite + Motion (`motion/react`) + Lucide React + Recharts.
+- `backend/`: Node.js + Express + Helmet + CORS, WebSocket con token del ESP32, rate limits, validación estricta y latido.
+- `firmware/SCP100/`: sketch ESP32, telemetría JSON periódica en cola FreeRTOS y conexión WebSocket desde otra tarea.
+
+No se agregó Supabase todavía: el backend guarda solo **las últimas 180 temperaturas en memoria** y eventos recientes. No es persistente ni auditable tras reiniciar el servidor. Si deseas históricos permanentes, instalaremos Supabase posteriormente.
+
+## Instalación
+
+Requisitos: Node 20.19+ o Node 22.12+ y Arduino IDE con ESP32 Arduino Core.
 
 ```bash
+git pull origin main
 npm install
+```
+
+Generar secreto aleatorio local (no publicarlo):
+
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
+
+Crear `backend/.env` a partir de `backend/.env.example`:
+
+```dotenv
+PORT=3001
+HOST=0.0.0.0
+CORS_ORIGIN=http://localhost:5173
+ESP32_TOKEN=PEGAR_AQUI_TOKEN_ALEATORIO_GENERADO
+```
+
+Para redes domésticas, abre solamente el puerto 3001 en el firewall local a las IP de la LAN que deban acceder (no abrir acceso público). El servidor escucha en `0.0.0.0` para que la ESP32 pueda enviar datos. `ESP32_TOKEN` es obligatorio: si no está configurado o es débil, la conexión del equipo se deshabilita.
+
+```bash
 npm run dev
 ```
 
-- Dashboard: http://localhost:5173
-- API: http://localhost:3001/api/health
-- WebSocket dashboard: ws://localhost:3001/ws/dashboard
-- WebSocket futuro ESP32: ws://localhost:3001/ws/esp32
+- Panel: **http://localhost:5173**
+- API: **http://localhost:3001/api/health**
+- WebSocket dashboard: **ws://localhost:3001/ws/dashboard**
+- WebSocket ESP32: **ws://IP-LAN-DEL-PC:3001/ws/esp32**, autenticación por cabecera `x-device-token`.
 
-El modo predeterminado es **demo**; produce mediciones sintéticas cada segundo y recorre los estados de calentamiento, objetivo, mantenimiento, recuperación, finalizado y descarga. No representa tiempos reales de producción.
+## Firmware
 
-## Backend
-Copiar `backend/.env.example` a `backend/.env`. Variables:
-- `PORT=3001`
-- `CORS_ORIGIN=http://localhost:5173` (múltiples orígenes separados por coma)
-- `TELEMETRY_MODE=demo` o `device`
-- `ESP32_TOKEN=<token-seguro>` para conectar el futuro equipo
+Ver instrucciones específicas en [firmware/README.md](firmware/README.md). Hay que copiar `firmware/SCP100/telemetry_config.example.h` a `firmware/SCP100/telemetry_config.h` y completar SSID, clave WiFi, IP local del PC y mismo token.
 
-Con `TELEMETRY_MODE=device`, se desactiva el simulador y se esperan mensajes JSON del dispositivo vía `/ws/esp32`. Se autentica con cabecera `x-device-token` o, para dispositivos que no permiten cabeceras, `?token=<token>`; para producción **usar WSS**, no registrar el token ni compartirlo.
+`telemetry_config.h` está excluido de git para evitar que subas secretos. El firmware envía JSON a intervalos de un segundo por WebSocket. La cola de telemetría se limita a la última muestra para no interferir con la lógica del proceso si la red falla.
 
-## Frontend
-`frontend/.env.example` contiene `VITE_API_URL=http://localhost:3001`. Para alojar frontend y backend en dominios distintos, establece `VITE_API_URL` con la URL HTTPS pública del backend **antes del build**. En local Vite redirige `/api` y `/ws` al servidor de backend.
-
-```bash
-npm run build
-```
+Para producción remota, usar **WSS** con certificado CA configurado y un reverse proxy HTTPS. El firmware se niega a iniciar WSS si no se suministra una CA. **Nunca usar WS sin TLS a través de Internet**.
 
 ## API
-- `GET /api/health`: estado del servidor y conexión de dispositivo.
-- `GET /api/telemetry`: última muestra, eventos e histórico en memoria.
-- `WS /ws/dashboard`: recibe snapshots en tiempo real; solo lectura.
-- `WS /ws/esp32`: recibe mensajes autenticados de telemetría en modo dispositivo. No acepta órdenes de control.
 
-## Formato JSON futuro del ESP32
+- `GET /api/health`: salud del backend, presencia de dispositivo, antigüedad de la última telemetría.
+- `GET /api/telemetry`: snapshot actual, histórico en memoria y eventos.
+- `WS /ws/dashboard`: servidor transmite snapshots de solo lectura; rechaza comandos.
+- `WS /ws/esp32`: un equipo autenticado a la vez, recibe telemetría JSON y la valida.
 
-```json
-{
-  "schemaVersion": 1,
-  "deviceId": "SCP-100",
-  "batchId": "LOTE-001",
-  "state": "MANTENIMIENTO",
-  "stageMessage": "Mantenimiento en curso",
-  "temperature": 37.5,
-  "lastGoodTemperature": 37.5,
-  "objective": 38,
-  "tolerance": 8,
-  "minTemperature": 30,
-  "durationMs": 900000,
-  "remainingMs": 540000,
-  "counting": true,
-  "awaitingConfirmation": false,
-  "progress": 65,
-  "positionOK": true,
-  "gpio27": 0,
-  "pt100Valid": true,
-  "raw": 13264,
-  "maxFault": "0x00",
-  "consecutiveFaults": 0,
-  "faultLimit": 50,
-  "faultReason": "NINGUNO",
-  "authorized": false,
-  "startRequested": false,
-  "motorPermit": false,
-  "alarm": false,
-  "uptimeSec": 1140
-}
-```
+Los snapshots incluyen `deviceConnected` y `stale`. Una muestra se considera obsoleta si el equipo se desconectó o lleva más de 7 segundos sin transmitir. Una desconexión **no** transforma la última lectura en una lectura válida actual.
 
-Este formato será implementado en el ESP32 en una etapa posterior. El firmware actual imprime texto por Serial; **no** envía aún este JSON.
+## Seguridad sin autenticación de usuarios
 
-## Seguridad operativa
-Esta aplicación es una interfaz **de supervisión**, no un dispositivo de seguridad. El motor, interbloqueo por posición, STOP, protección térmica y calentador necesitan controles independientes del navegador, Wi-Fi y backend. La pasteurización requiere parámetros de temperatura/tiempo validados. Antes de publicar el dashboard en Internet, incorporar autenticación de usuarios.
+El backend incluye:
+- Token aleatorio por dispositivo en cabecera y comparación en tiempo constante.
+- Sin endpoints para encender motor, modificar parámetros o confirmar procesos.
+- Validación de formato JSON y límites de tamaño y frecuencia.
+- Máximo de conexiones de dashboard y heartbeat para expulsar clientes muertos.
+- Encabezados HTTP de Helmet, política CORS, comprobación de `Origin` en el WebSocket web y límites de peticiones.
+- Credenciales en archivos `.env` y `telemetry_config.h` ignorados por git.
 
-## Despliegue previsto
-Frontend Vercel, backend Render con soporte WebSocket. Posteriormente Supabase para lotes, muestras y eventos persistentes.
+**Importante:** no agregar login significa que la API y el panel **no tienen control de acceso para lectores**. CORS y `Origin` **no son autenticación**; cualquier cliente que tenga acceso de red a `/api/telemetry` puede leer datos. Usa una red privada/VPN o una política de firewall/reverse proxy si los datos son sensibles. No exponer el dashboard públicamente sin aislamiento de red.
+
+## Advertencia industrial
+
+La interfaz y red son exclusivamente de supervisión. El control del motor, parada de emergencia, enclavamiento de posición y el calentador requieren un circuito de seguridad independiente del ESP32 y el servidor. La duración y temperatura de pasteurización deben validarse con el proceso sanitario específico. El permiso original del firmware depende de `autorizado`, no de `marchaSolicitada`; revisar el circuito antes de energizar potencia.
+
+## Despliegue posterior
+
+Frontend estático en Vercel y backend WebSocket persistente en Render. Antes de hacerlo público, restringir la lectura mediante acceso de red privado, firewall o VPN; no exponer un dashboard sin login a Internet.
