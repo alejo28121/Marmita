@@ -210,10 +210,14 @@ server.on("upgrade", (req, socket, head) => {
       logEsp32Handshake("401: token incorrecto o ausente");
       return rejectUpgrade(socket, 401, "Unauthorized");
     }
-    // No sustituir una ESP32 conectada con otra fuente.
-    if (isDeviceConnected()) {
-      logEsp32Handshake("409: ya existe una ESP32 conectada");
-      return rejectUpgrade(socket, 409, "Conflict");
+    // Solo una fuente activa: una nueva conexion autenticada reemplaza
+    // inmediatamente una sesion anterior que pudo quedar semiabierta.
+    // Ambas deben tener el mismo token secreto; no se admiten visitantes.
+    if (device && device.readyState !== WebSocket.CLOSED) {
+      logEsp32Handshake("Reconexion autenticada: reemplazando sesion anterior");
+      const oldDevice = device;
+      device = null;
+      oldDevice.terminate();
     }
     console.info("[WS/ESP32] 101: handshake autorizado");
     deviceWss.handleUpgrade(req, socket, head, ws => deviceWss.emit("connection", ws));
@@ -235,6 +239,8 @@ deviceWss.on("connection", ws => {
   ws.connectedOrLastDataAt = Date.now();
   let lastSampleAt = 0;
   let errors = 0;
+  let samplesReceived = 0;
+  const connectedAt = Date.now();
   ws.on("pong", () => { ws.isAlive = true; });
   ws.on("message", (data, isBinary) => {
     if (isBinary || data.length > 8192) {
@@ -258,6 +264,10 @@ deviceWss.on("connection", ws => {
       }
       errors = 0;
       ws.connectedOrLastDataAt = Date.now();
+      samplesReceived++;
+      if (samplesReceived === 1 || samplesReceived % 30 === 0) {
+        console.info("[WS/ESP32] Telemetria OK: " + samplesReceived + " muestras");
+      }
       ingest(parsed);
     } catch (error) {
       errors++;
@@ -270,7 +280,9 @@ deviceWss.on("connection", ws => {
   });
   ws.on("close", (code, reason) => {
     console.warn("[WS/ESP32] Conexion cerrada codigo=" + code +
-      " motivo=" + safeText(reason.toString(), 80));
+      " motivo=" + safeText(reason.toString(), 80) +
+      " duracion=" + Math.round((Date.now() - connectedAt) / 1000) +
+      "s muestras=" + samplesReceived);
     if (device === ws) {
       device = null;
       addEvent("warning", "ESP32 desconectada");
