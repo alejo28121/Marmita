@@ -181,6 +181,15 @@ function constantTimeMatch(supplied) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+const handshakeLogTimes = new Map();
+function logEsp32Handshake(message) {
+  const now = Date.now();
+  if (now - (handshakeLogTimes.get(message) || 0) > 5000) {
+    console.warn("[WS/ESP32] " + message);
+    handshakeLogTimes.set(message, now);
+  }
+}
+
 server.on("upgrade", (req, socket, head) => {
   if (!takeIpSlot(req, 60)) return rejectUpgrade(socket, 429, "Too Many Requests");
   let pathname;
@@ -193,10 +202,20 @@ server.on("upgrade", (req, socket, head) => {
     return;
   }
   if (pathname === "/ws/esp32") {
-    if (!deviceEnabled) return rejectUpgrade(socket, 503, "Service Unavailable");
-    if (!constantTimeMatch(req.headers["x-device-token"])) return rejectUpgrade(socket, 401, "Unauthorized");
-    // A single ESP32 is supported, to prevent unknown devices from replacing the real source.
-    if (isDeviceConnected()) return rejectUpgrade(socket, 409, "Conflict");
+    if (!deviceEnabled) {
+      logEsp32Handshake("503: ESP32_TOKEN sin configurar o demasiado corto");
+      return rejectUpgrade(socket, 503, "Service Unavailable");
+    }
+    if (!constantTimeMatch(req.headers["x-device-token"])) {
+      logEsp32Handshake("401: token incorrecto o ausente");
+      return rejectUpgrade(socket, 401, "Unauthorized");
+    }
+    // No sustituir una ESP32 conectada con otra fuente.
+    if (isDeviceConnected()) {
+      logEsp32Handshake("409: ya existe una ESP32 conectada");
+      return rejectUpgrade(socket, 409, "Conflict");
+    }
+    console.info("[WS/ESP32] 101: handshake autorizado");
     deviceWss.handleUpgrade(req, socket, head, ws => deviceWss.emit("connection", ws));
     return;
   }
